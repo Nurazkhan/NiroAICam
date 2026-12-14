@@ -25,6 +25,8 @@ by *Naizagai Lab* ⚡
   <img src="images/backview.png" alt="aicam" width="550">
 </p>
 
+Demo в тиктоке: https://vt.tiktok.com/ZSGARN8sC/
+
 ---
 
 ## 📑 Оглавление
