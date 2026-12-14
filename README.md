@@ -1,9 +1,15 @@
 <a id="top"></a>
 
-<div align="center">
+<div align="center" >
 
-# 📸 Niro AI camera
-### Или просто ИИ шпора с камерой
+
+
+## 📸 Niro AI camera 
+by *Naizagai Lab* ⚡ 
+
+<img src="images/logo.png?width=100" alt="Description" width="50" style="border-radius: 12px;">
+
+###### Или просто ИИ шпора с камерой
 
 ![ESP32-S3](https://img.shields.io/badge/ESP32--S3-N16R8-E7352C?style=for-the-badge&logo=espressif&logoColor=white)
 ![Arduino IDE](https://img.shields.io/badge/Arduino_IDE-00979D?style=for-the-badge&logo=arduino&logoColor=white)
