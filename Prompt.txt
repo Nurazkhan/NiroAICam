@@ -1,0 +1,235 @@
+Build a complete, production-ready Arduino project for an **ESP32-S3-CAM N16R8** (16 MB Flash, 8 MB OPI PSRAM)
+    wired to a **172×320 ST7789 IPS SPI TFT** and **3 push buttons** that acts as a handheld **AI Vision Camera &
+    Reader** (capture photos, send high-res SXGA images to a vision LLM over HTTPS/TLS, and read formatted Markdown +
+    LaTeX math answers in English, Russian, Kazakh, and Chinese with smooth continuous scrolling and OTA updates).
+
+    Follow every hardware, software, UI, font, networking, and reliability specification below strictly.
+
+    ---
+
+    ### 1. Target Hardware, Libraries & Arduino IDE Settings
+    - **Board:** ESP32-S3 Dev Module (`esp32:esp32:esp32s3`, ESP32 Arduino Core 3.x)
+    - **PSRAM:** OPI PSRAM (8 MB)
+    - **Flash Size:** 16 MB
+    - **Partition Scheme:** Dual-OTA layout (`app3M_fat9M_16MB` — 3 MB APP / 9.9 MB FATFS)
+    - **Required Libraries:** `Arduino_GFX_Library` (v1.7+), `ArduinoJson` (v7+), plus built-in ESP32 libraries
+    (`WiFi`, `WiFiClientSecure`, `ESPmDNS`, `ArduinoOTA`, `esp_camera`, `mbedtls/base64`).
+    - **DO NOT `#include <U8g2lib.h>`:** `Arduino_GFX` auto-parses ~15 MB of CJK headers when `U8g2lib.h` is
+    included, making builds painfully slow. Use lightweight custom PROGMEM bitmap fonts instead (see Section 7).
+
+    ### 2. Exact Pinout
+    - **Buttons (active-LOW, `INPUT_PULLUP`):**
+      - `BTN_1 = 3` (Open Camera / Back / Return to Standby)
+      - `BTN_2 = 2` (Take Picture / Continuous Scroll Up)
+      - `BTN_3 = 1` (Send to AI / Continuous Scroll Down)
+    - **ST7789 172×320 IPS TFT (`Arduino_ESP32SPI` @ 40 MHz, `Arduino_ST7789(bus, TFT_RST, 1, true, 172, 320, 34, 0,
+    34, 0)` — held in LANDSCAPE `320×172`):**
+      - `TFT_SCK = 21`, `TFT_MOSI = 47`, `TFT_RST = 42`, `TFT_DC = 41`, `TFT_CS = 14`, `TFT_BLK = 48` (set HIGH in
+      `setup()`)
+    - **Camera (ESP32-S3-CAM N16R8):**
+      - `PWDN = -1`, `RESET = -1`, `XCLK = 15`, `SIOD = 4`, `SIOC = 5`
+      - `Y9 = 16`, `Y8 = 17`, `Y7 = 18`, `Y6 = 12`, `Y5 = 10`, `Y4 = 8`, `Y3 = 9`, `Y2 = 11`
+      - `VSYNC = 6`, `HREF = 7`, `PCLK = 13`
+
+    ---
+
+    ### 3. Project File Structure (5 Files in Sketch Folder)
+    1. `ESP32S3CamtoTFT.ino` — Main sketch: config, state machine, non-blocking buttons, camera pipeline, HTTPS/TLS
+    AI client, OTA, UI & micro-animations.
+    2. `UnicodeFont8x14.h` — ~4.6 KB PROGMEM 8×14 bitmap font (291 sorted Unicode glyphs with O(log N) binary-search
+    lookup).
+    3. `CjkFont14x14.h` — Tiny declaration header for the CJK font (`CJK_W = 14`, `CJK_H = 14`,
+    `cjkFindGlyph(uint16_t cp)`).
+    4. `CjkFont14x14.cpp` — Separate `.cpp` translation unit (~201 KB PROGMEM) containing ~6,869 sorted 14×14 Chinese
+    glyphs so Arduino IDE compiles and caches it once.
+    5. `RichTextEngine.h` — UTF-8 decoder, LaTeX-to-Unicode math converter, Markdown block & inline parser,
+    pixel-accurate mixed 8px/14px CJK+Latin word wrapper, and vertically clipped pixel blitter.
+
+    ---
+
+    ### 4. Top-of-File User Configuration
+    Put all user-editable settings cleanly at the top of `ESP32S3CamtoTFT.ino`:
+    - **Wi-Fi:** `WIFI_SSID`, `WIFI_PASSWORD` (placeholders).
+    - **OTA:** `OTA_HOSTNAME = "esp32-aicam"`, `OTA_PASSWORD = ""` (optional).
+    - **Camera Orientation & Capture Quality:**
+      - `#define CAM_HMIRROR 1` (un-mirrors sensor in hardware for BOTH live preview and AI JPEG)
+      - `#define CAM_VFLIP 0`
+      - `#define CAM_ROTATE_CW 1` (1 = 90° clockwise, 0 = 90° counter-clockwise)
+      - `#define AI_CAPTURE_SIZE FRAMESIZE_SXGA` (`1280×1024`)
+      - `#define AI_CAPTURE_QUAL 10`
+    - **Swappable AI Provider Config** (parameterized via `AI_HOST`, `AI_PATH`, `AI_API_KEY`, `AI_MODEL`,
+    `AI_EXTRA_HEADERS` so swapping only requires commenting/uncommenting one block):
+      - **Active provider:** Zhipu BigModel (`open.bigmodel.cn`, `/api/paas/v4/chat/completions`, model
+      `glm-4v-flash`, `AI_EXTRA_HEADERS = ""`).
+      - **Commented-out fallback provider (preserved for easy swap):** OpenRouter (`openrouter.ai`,
+      `/api/v1/chat/completions`, model `openrouter/free`, `AI_EXTRA_HEADERS = "HTTP-Referer:
+      https://esp32-aicam.local\r\nX-Title: ESP32-S3 AI Cam\r\n"`).
+    - **Prompt (`AI_PROMPT`):**
+      `"The image may be rotated 90 degrees. Read any text or math in this image and answer it or solve it if it is a
+      question or explain it concisely in the same language as the image. You may use Markdown and LaTeX math
+      ($...$)."`
+
+    ---
+
+    ### 5. Camera Pipeline & Uncropped Portrait-in-Landscape Viewfinder
+    - **Safe Camera Lifecycle:**
+      - Track `bool cameraActive` so `esp_camera_deinit()` is only called when active.
+      - Always zero-initialize `camera_config_t config = {};` (prevents ESP32 core 3.x stack-garbage init errors).
+      - Use `fb_location = psramFound() ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM`, `fb_count = (format ==
+      PIXFORMAT_RGB565) ? 2 : 1`, and `grab_mode = (fb_count > 1) ? CAMERA_GRAB_LATEST : CAMERA_GRAB_WHEN_EMPTY`.
+      - After `esp_camera_init`, configure `sensor_t *s = esp_camera_sensor_get()`: `set_hmirror(s, CAM_HMIRROR)`,
+      `set_vflip(s, CAM_VFLIP)`, `set_sharpness(s, 2)`, `set_gainceiling(s, GAINCEILING_4X)`, `set_whitebal(s, 1)`,
+      `set_awb_gain(s, 1)`, `set_exposure_ctrl(s, 1)`, `set_aec2(s, 1)`.
+    - **Portrait Viewfinder Inside Landscape `320×172` Display (Zero Cropping):**
+      - The camera sensor is physically rotated 90° relative to the landscape screen.
+      - Capture `FRAMESIZE_QVGA` (`320×240`, `PIXFORMAT_RGB565` Big-Endian) for live preview.
+      - Precompute two lookup tables `lutX[128]` (`0..239`) and `lutY[172]` (`0..319`) and allocate a 44 KB PSRAM
+      buffer `previewBuf` (`128×172` `uint16_t`).
+      - Rotate 90° (CW or CCW per `CAM_ROTATE_CW`) and scale-fit the full `320×240` frame into `128×172` (~exact 3:4
+      ratio, nothing cut off), then blit centered at `x = 96` (`PREVIEW_X = (320 - 128) / 2`) using
+      `gfx->draw16bitBeRGBBitmap(PREVIEW_X, 0, previewBuf, 128, 172)`.
+      - Use the 96 px left and right side margins for a clean, unobstructed side HUD + L-shaped viewfinder corner
+      brackets.
+    - **High-Res SXGA Capture (`captureHighResPhoto()`):**
+      - Play a crisp 65 ms white shutter flash over the viewfinder, re-blit the frozen `previewBuf`, turn corner
+      brackets amber, and show a `Capturing SXGA...` pill in the right sidebar without covering the photo.
+      - Free any previous `capturedJpeg` (`nullptr` + `capturedLen = 0`), re-init camera to `PIXFORMAT_JPEG`,
+      `FRAMESIZE_SXGA` (`1280×1024`), quality `10`.
+      - Discard 3 warm-up frames (`70 ms` apart) for auto-exposure/AWB settle, grab the final frame, copy to PSRAM
+      (`ps_malloc`, fallback `malloc`), and immediately call `deinitCamera()` to save power and free DMA before
+      Wi-Fi/TLS or OTA.
+
+    ---
+
+    ### 6. Rock-Solid Wi-Fi, HTTPS/TLS Upload, HTTP/1.1 & JSON Parsing
+    Implement these critical reliability fixes (specifically avoiding ESP32 Arduino Core 3.x pitfalls):
+    - **Wi-Fi:** `WiFi.mode(WIFI_STA)`, `WiFi.persistent(false)`, `WiFi.setAutoReconnect(true)`,
+    `WiFi.setHostname(OTA_HOSTNAME)`, `WiFi.setSleep(false)` (prevents TLS upload stalls on mobile hotspots).
+    Periodically check/reconnect Wi-Fi every 5s in `loop()` and also run an on-demand 8s reconnect before sending to
+    AI if disconnected.
+    - **ESP32 Core 3.x Timeout Fix:** `WiFiClientSecure::setTimeout()` inherits `Stream::setTimeout()` which takes
+    **milliseconds** (NOT seconds!). Set:
+      - `client.setTimeout(45000);` (45 s in ms)
+      - `client.setConnectionTimeout(15000);` (15 s in ms)
+      - `client.setHandshakeTimeout(20);` (20 s in seconds)
+      - Never rely on `Stream::readStringUntil('\n')`; write a dedicated `readLineTimeout(client, outLine, timeoutMs,
+      animateWait)` helper with explicit `millis()` timeout and optional live thinking-dot animation.
+    - **Safe TLS Streaming Upload:**
+      - Base64-encode `capturedJpeg` into PSRAM via `mbedtls_base64_encode` and verify its return code `== 0`.
+      - Properly JSON-escape `AI_MODEL` and `AI_PROMPT`.
+      - Build OpenAI-compatible vision chat completions JSON (`"stream": false`, `"image_url": {"url":
+      "data:image/jpeg;base64,..."}` + text prompt).
+      - Retry `client.connect(AI_HOST, 443)` once on transient failure (logging `client.lastError()`).
+      - Send HTTP headers + JSON body using `writeChunkedTLS()` copying **1 KB at a time into internal stack RAM**
+      (avoids PSRAM/mbedTLS cache stalls), feeding `yield()`, timing out if no progress for 15s, and updating a live
+      on-screen upload progress bar (`0% -> 100%`).
+    - **Complete HTTP/1.1 Response Reader:**
+      - Handle intermediate `HTTP 100 Continue` header blocks cleanly.
+      - Parse both `Transfer-Encoding: chunked` (stripping `;extensions`, validating hex with `strtoul` `endPtr`,
+      consuming trailing CRLF) AND exact `Content-Length` (stopping immediately when full body is received), capped
+      at 48 KB max response size.
+    - **Filtered `ArduinoJson` v7 Parsing:**
+      - Use `DeserializationOption::Filter` keeping only `choices[0].message.content`,
+      `choices[0].message.reasoning_content`, `error.message`, and `error.code` (prevents OOM on large
+      reasoning/metadata payloads).
+      - Detect and cleanly display `error.message` even if an API returns HTTP 200 with an error JSON object.
+
+    ---
+
+    ### 7. Custom Multilingual Bitmap Fonts (English + Russian + Kazakh + Chinese + Math)
+    Generate two crisp 1-bit monochrome PROGMEM font tables (e.g. via Python + Pillow using FreeType `fontmode="1"`
+    1-bit hinting) with sorted `uint16_t` Unicode codepoints for O(log N) binary search:
+    1. **`UnicodeFont8x14.h` (8×14 px, `uint8_t[14]` per glyph, 291 glyphs, ~4.6 KB Flash):**
+       - Primary font: `Consolas` (`consola.ttf` @ 13px, baseline 11), fallback for missing advanced math glyphs:
+       `Cambria Math` (`cambria.ttc` @ 12px).
+       - Must include 100% coverage of:
+         - Basic ASCII (`U+0020..U+007E`)
+         - Full Russian Cyrillic (`А–Я`, `а–я`, `Ё`, `ё`)
+         - All 9 Kazakh Cyrillic letters upper & lower (`Ә ә Ғ ғ Қ қ Ң ң Ө ө Ұ ұ Ү ү Һ һ І і`) + `₸`, `«»`, `№`, `—`,
+         `–`, `•`, `…`, `°`
+         - Full Greek (`α–ω`, `Γ Δ Θ Λ Π Σ Φ Ψ Ω`)
+         - Math operators/relations/sets/calculus (`± × ÷ · ≠ ≤ ≥ ≈ ≡ ∞ ∝ √ ∛ ∑ ∏ ∫ ∂ ∇ ∠ ⊥ ∥ ∈ ∉ ⊂ ⊃ ∪ ∩ ∅ ∀ ∃ → ← ↔
+         ⇒ ⇔`)
+         - Unicode superscripts (`⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿⁱ`) and subscripts (`₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑᵢⱼₖₙₓ`).
+    2. **`CjkFont14x14.h` + `CjkFont14x14.cpp` (14×14 px, `uint16_t[14]` per glyph, ~6,869 glyphs, ~201 KB Flash):**
+       - Rasterized from `SimSun` (`simsun.ttc` @ 14px, `fontmode="1"` — uses SimSun's ultra-crisp embedded 14px
+       pixel bitmap strike!).
+       - Must include all 6,763 GB2312 Level 1 + Level 2 Simplified Chinese characters + CJK punctuation
+       (`　、。〃々〈〉《》「」『』【】〔〕！？，．：；（）［］｛｝～￥`) + common high-frequency Traditional Chinese
+       characters.
+       - Store the big arrays as `static const ... PROGMEM` inside `CjkFont14x14.cpp` and expose only `const
+       uint16_t* cjkFindGlyph(uint16_t cp);` in `CjkFont14x14.h`.
+
+    ---
+
+    ### 8. Rich Markdown + LaTeX Math Engine (`RichTextEngine.h`)
+    - **UTF-8 Decoder & Normalization:** Decode 1-, 2-, and 3-byte UTF-8 to `uint16_t` codepoints (cleanly skipping
+    4-byte emoji). Normalize smart quotes (`“”` → `"`, `‘’` → `'`), NBSP, Unicode minus `−` → `-`, and full-width
+    ASCII digits/letters (`０-９`, `Ａ-Ｚ`, `ａ-ｚ`) → half-width ASCII while keeping CJK punctuation intact.
+    - **Recursive LaTeX-to-Unicode Converter (`convertLatexToUnicode`):**
+      - Handle balanced nested `{...}` brace groups (`readLatexArg`).
+      - Convert `\frac{A}{B}` (plus `\dfrac`, `\tfrac`, `\cfrac`) → `A/B` with parentheses only around compound
+      expressions (e.g. `\frac{-b \pm \sqrt{\Delta}}{2a}` → `(-b ± √Δ)/(2a)`).
+      - Convert `\sqrt[3]{X}` → `∛X`, `\sqrt[n]{X}` → `ⁿ√X`, `\sqrt{X}` → `√X` or `√(X)`.
+      - Convert `^{...}` / `^x` and `_{...}` / `_x` to Unicode superscripts/subscripts when all chars are mappable
+      (and `^\circ` → `°`), otherwise emit clean `^(...)` / `_(...)`.
+      - Unwrap `\text`, `\mathrm`, `\mathbf`, `\textbf`, `\textit`, `\mathcal`, `\mathbb`, `\operatorname`,
+      `\boxed{...}` → `[...]`, `\begin{...}`/`\end{...}` (`\\` → newline, `&` → space).
+      - Strip sizing commands (`\left`, `\right`, `\big`, `\Big`, `\displaystyle`, `\limits`) and convert 70+ LaTeX
+      symbol commands (Greek, operators, relations, arrows, sets, calculus) to their exact Unicode glyphs; emit plain
+      function names (`sin`, `cos`, `log`, `lim`, etc.).
+    - **Markdown Block & Inline Parser:**
+      - Blocks: `#`/`##`/`###` headings (bold cyan/mint + subtle underline on `#`), fenced ` ``` ` code blocks (dark
+      card + mint left bar + mint text), display math `$$...$$` and `\[...\]` (single-line or multi-line; dark card +
+      gold left bar + warm gold text), `> ` blockquotes (left cyan bar + cool grey-blue text), `-`/`*`/`+`/`•`
+      bullets (cyan dot + 14 px hanging indent), numbered lists (`1. ` in bold cyan), horizontal rules
+      `---`/`***`/`___`.
+      - Inline spans (preserved across wrapped lines via per-codepoint `CharStyle` bitmask): `**bold**` / `__bold__`
+      (1px faux-bold on 8×14 glyphs; crisp non-smeared on 14×14 CJK), `*italic*`, `` `inline code` `` (dark pill
+      background + mint text), `$inline math$` / `\(...\)` (gold text; avoid matching currency like `"$5 and $10"` by
+      requiring non-space after opening `$` and before closing `$`), bare LaTeX commands outside `$`, and
+      `[label](url)` links.
+    - **Mixed-Width Pixel-Accurate Word Wrapping (305 px usable width):**
+      - Measure exact pixel widths (`8 px` for narrow glyphs, `14 px` for CJK glyphs).
+      - Break cleanly on spaces, **between CJK characters** (respecting closing CJK punctuation rules so
+      `，。！？：；）》】」』、` don't start a line), or after math operators `, + - = /` for long unbroken formulas.
+
+    ---
+
+    ### 9. UI Theme, Non-Blocking Buttons, Continuous Scrolling & OTA
+    - **Color Palette (Dark Tech RGB565):** Deep obsidian bg (`0x0842`), slate cards (`0x10A4`), subtle borders
+    (`0x2968`), electric cyan accent (`0x06BF`), mint success (`0x2FE8`), warm amber (`0xFD20`), soft coral error
+    (`0xF986`), warm gold math (`0xFEEA`), deep navy status bar (`0x1149`).
+    - **Non-Blocking Debounced Buttons (`ButtonState`):** 35 ms debounce, exposing both edge-triggered
+    `consumePress()` and continuous `isHeld()` + `holdDurationMs()` so buttons never block `ArduinoOTA.handle()` or
+    animations.
+    - **4-State Flow & Lightweight Micro-Animations:**
+      1. **Boot / Wi-Fi Connect:** Centered status card with animated sliding cyan progress pill.
+      2. **`STATE_STANDBY`:** Header bar with a smoothly breathing online/offline status dot (only repaints an 8×8
+      circle), `[BTN 1] Open Cam` CTA card, and info card showing Wi-Fi IP, active `AI_MODEL`, `SXGA`, and `OTA:
+      Ready (esp32-aicam.local)`.
+      3. **`STATE_CAMERA`:** Centered 128×172 uncropped portrait viewfinder with cyan corner brackets, blinking
+      `LIVE` dot, `AI: SXGA` pill, `[B1] Home`, `[B2] Snap`.
+      4. **`STATE_PREVIEW`:** Frozen portrait photo stays unobstructed in the center; left sidebar shows `FROZEN`,
+      JPEG KB size, `[B1] Back`; right sidebar shows green `[B3] Send AI`.
+      5. **Upload & Thinking:** Live TLS upload progress bar (`0%..100%`) → smooth bouncing 3-dot `"AI Thinking..."`
+      animation while awaiting response.
+      6. **`STATE_RESULT` (Flicker-Free Continuous Momentum Scroll):**
+         - Render the `320×154` text viewport into an offscreen `Arduino_Canvas` framebuffer in PSRAM
+         (`resultCanvas->begin(GFX_SKIP_OUTPUT_BEGIN)`) with automatic fallback to direct `gfx` drawing if allocation
+         fails.
+         - Play a fast ~120 ms ease-out slide-in reveal when the answer arrives.
+         - Hold `BTN_2` (Up) or `BTN_3` (Down) for **60 Hz pixel-by-pixel continuous scrolling** accelerating
+         smoothly from `85 px/s` to `200 px/s` over 0.7 s, with gentle momentum coasting (`scrollVel *= 0.80f`) on
+         release.
+         - Draw a sleek 3 px rounded vertical scrollbar on the right edge (`x = 315`) and an 18 px bottom status bar
+         (`[B1]Cam  [B2]Hold Up  [B3]Hold Dn` + `Top` / `XX%` / `End` / `All`).
+    - **OTA (`ArduinoOTA`):**
+      - Initialize automatically once Wi-Fi connects; call `ArduinoOTA.handle()` on every `loop()` iteration across
+      all states.
+      - In `ArduinoOTA.onStart()`: immediately call `deinitCamera()` and `freeCapturedJpeg()` so camera DMA/PSRAM
+      never collides with flash writes, and show a live OTA progress card + progress bar on the TFT; handle `onEnd`
+      and `onError` cleanly.
+
+    Generate all 5 files and verify clean compilation with `arduino-cli` targeting
+    `esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,PartitionScheme=app3M_fat9M_16MB` with zero errors or warnings
